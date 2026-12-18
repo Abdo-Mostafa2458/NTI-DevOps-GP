@@ -1,0 +1,89 @@
+---
+- name: Install PostgreSQL and Python dependencies
+  ansible.builtin.apt:
+    name:
+      - postgresql
+      - postgresql-contrib
+      - python3-psycopg2
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure PostgreSQL is enabled and running
+  ansible.builtin.service:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: Detect PostgreSQL cluster
+  ansible.builtin.command:
+    cmd: pg_lsclusters --no-header
+  register: pg_clusters
+  changed_when: false
+
+- name: Set PostgreSQL configuration directory
+  ansible.builtin.set_fact:
+    pg_config_dir: >-
+      /etc/postgresql/{{ pg_clusters.stdout_lines[0].split()[0] }}/{{ pg_clusters.stdout_lines[0].split()[1] }}
+
+- name: Configure PostgreSQL listening address
+  ansible.builtin.lineinfile:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+    regexp: '^\s*#?\s*listen_addresses\s*='
+    line: "listen_addresses = '*'"
+  notify: Restart PostgreSQL
+
+- name: Configure password encryption
+  ansible.builtin.lineinfile:
+    path: "{{ pg_config_dir }}/postgresql.conf"
+    regexp: '^\s*#?\s*password_encryption\s*='
+    line: "password_encryption = 'scram-sha-256'"
+  notify: Restart PostgreSQL
+
+- name: Allow application servers in pg_hba.conf
+  ansible.builtin.blockinfile:
+    path: "{{ pg_config_dir }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE MANAGED APP ACCESS"
+    block: |
+      {% for cidr in postgresql_allowed_app_cidrs %}
+      host appdb appuser {{ cidr }} scram-sha-256
+      {% endfor %}
+  notify: Restart PostgreSQL
+
+- name: Create application database user
+  block:
+    - name: Ensure application database user exists
+      community.postgresql.postgresql_user:
+        login_user: postgres
+        login_unix_socket: /var/run/postgresql
+        name: "{{ db_secret.username }}"
+        password: "{{ db_secret.password }}"
+        role_attr_flags: LOGIN
+        state: present
+      become: true
+      become_user: postgres
+      no_log: true
+
+  rescue:
+    - name: Display sanitized PostgreSQL error
+      ansible.builtin.debug:
+        msg:
+          error: "{{ (ansible_failed_result.msg | default('No error message')) | replace(db_secret.password, '[REDACTED]') }}"
+          stderr: "{{ (ansible_failed_result.stderr | default('')) | replace(db_secret.password, '[REDACTED]') }}"
+          exception: "{{ (ansible_failed_result.exception | default('')) | replace(db_secret.password, '[REDACTED]') }}"
+
+    - name: Stop after diagnostic
+      ansible.builtin.fail:
+        msg: "PostgreSQL user task failed. See sanitized diagnostic above."
+
+- name: Create application database
+  community.postgresql.postgresql_db:
+    login_user: postgres
+    login_unix_socket: /var/run/postgresql
+    name: "{{ db_secret.dbname }}"
+    owner: "{{ db_secret.username }}"
+    encoding: UTF8
+    state: present
+  become: true
+  become_user: postgres
+  no_log: true

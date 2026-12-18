@@ -1,0 +1,75 @@
+---
+- name: NTI Docker Application Migration
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+
+    - name: Install Docker Engine and AWS SDK
+      block:
+
+        - ansible.builtin.apt:
+            name:
+              - docker.io
+              - python3-boto3
+            state: present
+            lock_timeout: 60
+            policy_rc_d: 101
+            fail_on_autoremove: true
+
+      rescue:
+
+        - ansible.builtin.apt:
+            name:
+              - docker.io
+              - python3-boto3
+            state: present
+            update_cache: true
+            lock_timeout: 60
+            policy_rc_d: 101
+            fail_on_autoremove: true
+
+    - name: Install Docker deployment script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/nti-docker-runtime.py"
+        dest: /usr/local/sbin/nti-docker-runtime.py
+        mode: '0700'
+        owner: root
+        group: root
+
+    - name: Prepare Docker networking
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - /usr/local/sbin/nti-docker-runtime.py
+          - prepare
+          - "{{ application_image }}"
+          - "{{ database_host }}"
+          - "{{ deployment_id }}"
+
+    - name: Enable Docker Engine
+      ansible.builtin.systemd:
+        name: docker
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Stage application in Docker
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - /usr/local/sbin/nti-docker-runtime.py
+          - stage
+          - "{{ application_image }}"
+          - "{{ database_host }}"
+          - "{{ deployment_id }}"
+      register: deployment
+
+    - name: Display Docker deployment
+      ansible.builtin.debug:
+        var: deployment.stdout_lines

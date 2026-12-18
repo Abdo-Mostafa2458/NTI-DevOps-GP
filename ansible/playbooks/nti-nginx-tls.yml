@@ -1,0 +1,257 @@
+---
+- name: NTI Nginx TLS Configuration
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    tls_dir: /etc/nginx/nti-ssl
+    tls_site: /etc/nginx/conf.d/nti-https.conf
+
+  tasks:
+
+    - name: Verify existing Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Verify Docker application before deployment
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:3001{{ item }}"
+        status_code: 200
+        use_proxy: false
+        timeout: 15
+      loop:
+        - /healthz
+        - /db-check
+        - /notes
+
+    - name: Create secure certificate directory
+      ansible.builtin.file:
+        path: "{{ tls_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Check existing certificate
+      ansible.builtin.stat:
+        path: "{{ tls_dir }}/nti.crt"
+      register: existing_cert
+
+    - name: Check existing private key
+      ansible.builtin.stat:
+        path: "{{ tls_dir }}/nti.key"
+      register: existing_key
+
+    - name: Prevent replacement of incomplete certificate pair
+      ansible.builtin.assert:
+        that:
+          - existing_cert.stat.exists == existing_key.stat.exists
+        fail_msg: Incomplete certificate pair detected.
+
+    - name: Generate self signed certificate
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+
+        openssl req -x509 -nodes \
+          -newkey rsa:2048 \
+          -sha256 \
+          -days 365 \
+          -keyout /etc/nginx/nti-ssl/nti.key \
+          -out /etc/nginx/nti-ssl/nti.crt \
+          -subj "/C=EG/O=NTI DevOps/CN=localhost" \
+          -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+      args:
+        executable: /bin/bash
+      when: not existing_cert.stat.exists
+
+    - name: Protect TLS private key
+      ansible.builtin.file:
+        path: "{{ tls_dir }}/nti.key"
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Verify certificate validity
+      ansible.builtin.command:
+        cmd: openssl x509 -checkend 86400 -noout -in /etc/nginx/nti-ssl/nti.crt
+      changed_when: false
+
+    - name: Inspect existing TLS site
+      ansible.builtin.stat:
+        path: "{{ tls_site }}"
+      register: site_before
+
+    - name: Configure and validate HTTPS
+      block:
+
+        - name: Deploy HTTPS reverse proxy
+          ansible.builtin.copy:
+            dest: "{{ tls_site }}"
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+            content: |
+              server {
+                  listen 443 ssl default_server;
+                  server_name _;
+
+                  server_tokens off;
+
+                  ssl_certificate /etc/nginx/nti-ssl/nti.crt;
+                  ssl_certificate_key /etc/nginx/nti-ssl/nti.key;
+
+                  ssl_protocols TLSv1.2 TLSv1.3;
+                  ssl_session_cache shared:NTISSL:10m;
+                  ssl_session_timeout 10m;
+                  ssl_session_tickets off;
+
+                  add_header Strict-Transport-Security "max-age=86400" always;
+                  add_header X-Content-Type-Options "nosniff" always;
+                  add_header X-Frame-Options "SAMEORIGIN" always;
+                  add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+                  add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+                  location / {
+                      proxy_pass http://127.0.0.1:3001;
+                      proxy_http_version 1.1;
+
+                      proxy_set_header Host $host;
+                      proxy_set_header X-Real-IP $remote_addr;
+                      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                      proxy_set_header X-Forwarded-Proto https;
+                      proxy_set_header Connection "";
+
+                      proxy_connect_timeout 10s;
+                      proxy_read_timeout 60s;
+                      proxy_send_timeout 60s;
+                  }
+              }
+          register: tls_config
+
+        - name: Validate complete Nginx configuration
+          ansible.builtin.command: nginx -t
+          changed_when: false
+
+        - name: Reload Nginx
+          ansible.builtin.systemd:
+            name: nginx
+            state: reloaded
+          when: tls_config.changed
+
+        - name: Wait for HTTPS listener
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: 443
+            timeout: 20
+
+        - name: Verify HTTPS endpoints
+          ansible.builtin.uri:
+            url: "https://127.0.0.1{{ item }}"
+            ca_path: /etc/nginx/nti-ssl/nti.crt
+            validate_certs: true
+            status_code: 200
+            use_proxy: false
+            timeout: 15
+            return_content: false
+          loop:
+            - /
+            - /healthz
+            - /db-check
+            - /notes
+
+        - name: Verify original HTTP endpoints
+          ansible.builtin.uri:
+            url: "http://127.0.0.1{{ item }}"
+            status_code: 200
+            use_proxy: false
+            timeout: 15
+          loop:
+            - /healthz
+            - /db-check
+            - /notes
+
+        - name: Verify TLS versions and security headers
+          ansible.builtin.shell: |
+            set -euo pipefail
+
+            CERT=/etc/nginx/nti-ssl/nti.crt
+            URL=https://127.0.0.1/healthz
+
+            curl --noproxy '*' --cacert "$CERT" \
+              --tlsv1.2 --tls-max 1.2 \
+              --max-time 15 -fsS -o /dev/null "$URL"
+
+            echo "TLS 1.2: SUCCESS"
+
+            curl --noproxy '*' --cacert "$CERT" \
+              --tlsv1.3 --tls-max 1.3 \
+              --max-time 15 -fsS -o /dev/null "$URL"
+
+            echo "TLS 1.3: SUCCESS"
+
+            HEADERS=$(curl --noproxy '*' \
+              --cacert "$CERT" \
+              --max-time 15 -fsS -D - -o /dev/null "$URL")
+
+            for HEADER in \
+              Strict-Transport-Security \
+              X-Content-Type-Options \
+              X-Frame-Options \
+              Referrer-Policy \
+              Permissions-Policy
+            do
+              grep -i "^${HEADER}:" <<< "$HEADERS"
+            done
+
+            if grep -qi '^Server: nginx/' <<< "$HEADERS"; then
+              echo "ERROR: Nginx version exposed"
+              exit 1
+            fi
+
+            echo "SECURITY HEADERS: SUCCESS"
+
+            openssl x509 -in "$CERT" \
+              -noout -subject -dates -fingerprint -sha256
+
+          args:
+            executable: /bin/bash
+          register: tls_results
+          changed_when: false
+
+        - name: Display TLS results
+          ansible.builtin.debug:
+            var: tls_results.stdout_lines
+
+      rescue:
+
+        - name: Restore existing TLS site
+          ansible.builtin.copy:
+            src: "{{ tls_config.backup_file }}"
+            dest: "{{ tls_site }}"
+            remote_src: true
+          when:
+            - tls_config.backup_file is defined
+
+        - name: Remove failed new TLS site
+          ansible.builtin.file:
+            path: "{{ tls_site }}"
+            state: absent
+          when:
+            - not site_before.stat.exists
+
+        - name: Validate restored configuration
+          ansible.builtin.command: nginx -t
+          changed_when: false
+
+        - name: Reload restored configuration
+          ansible.builtin.systemd:
+            name: nginx
+            state: reloaded
+
+        - ansible.builtin.fail:
+            msg: TLS deployment failed. Previous Nginx site restored.

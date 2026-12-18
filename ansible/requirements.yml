@@ -1,0 +1,22 @@
+---
+collections:
+  - name: amazon.aws
+    version: "9.0.0"
+
+  - name: community.aws
+    version: "9.3.0"
+
+  - name: community.general
+    version: "7.5.2"
+
+  - name: community.postgresql
+    version: "2.4.3"
+
+  - name: community.docker
+    version: "3.4.11"
+
+  - name: community.crypto
+    version: "2.16.1"
+
+  - name: ansible.posix
+    version: "1.5.4"

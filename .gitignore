@@ -8,3 +8,40 @@ venv/
 .pytest_cache/
 .ruff_cache/
 *.log
+
+# Terraform local artifacts
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+ansible/collections/
+
+# NTI security and local files
+.env
+.env.*
+!.env.example
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.backup
+.terraform/
+**/.terraform/
+*.log
+__pycache__/
+*.py[cod]
+*.retry
+ansible/collections/

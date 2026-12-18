@@ -1,0 +1,55 @@
+
+---
+- name: NTI Local Server Configuration
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+
+    - name: Validate server role
+      ansible.builtin.assert:
+        that:
+          - nti_role in ['app', 'db']
+
+    - name: Configure Nginx service
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+      when: nti_role == 'app'
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+      when: nti_role == 'app'
+
+    - name: Verify application endpoints
+      ansible.builtin.uri:
+        url: "http://127.0.0.1{{ item }}"
+        status_code: 200
+        use_proxy: false
+        timeout: 15
+        return_content: false
+      loop:
+        - /healthz
+        - /db-check
+        - /notes
+      when: nti_role == 'app'
+
+    - name: Configure PostgreSQL service
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+      when: nti_role == 'db'
+
+    - name: Verify PostgreSQL readiness
+      ansible.builtin.command:
+        cmd: pg_isready -h 127.0.0.1 -p 5432
+      changed_when: false
+      when: nti_role == 'db'

@@ -1,0 +1,273 @@
+---
+- name: NTI PostgreSQL Automated Backup
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+
+    - name: Check AWS Python SDK
+      ansible.builtin.command:
+        cmd: /usr/bin/python3 -c "import boto3"
+      register: boto3_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install AWS Python SDK
+      ansible.builtin.apt:
+        name: python3-boto3
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: boto3_check.rc != 0
+
+    - name: Install PostgreSQL backup script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/nti-pg-backup.py
+        owner: root
+        group: root
+        mode: '0700'
+        content: |
+          #!/usr/bin/python3
+
+          import os
+          import sys
+          import hashlib
+          import tempfile
+          import subprocess
+          import uuid
+          import time
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          import boto3
+          from botocore.config import Config
+
+          BUCKET = "{{ backup_bucket }}"
+          ACCOUNT = "{{ backup_account }}"
+          REGION = "eu-north-1"
+          DATABASE = "appdb"
+
+          os.umask(0o077)
+
+          for name in (
+              "AWS_ACCESS_KEY_ID",
+              "AWS_SECRET_ACCESS_KEY",
+              "AWS_SESSION_TOKEN",
+              "AWS_PROFILE",
+              "AWS_DEFAULT_PROFILE"
+          ):
+              os.environ.pop(name, None)
+
+          os.environ["AWS_SHARED_CREDENTIALS_FILE"] = "/dev/null"
+          os.environ["AWS_CONFIG_FILE"] = "/dev/null"
+
+          session = boto3.Session(region_name=REGION)
+
+          credentials = session.get_credentials()
+
+          if credentials is None or credentials.method != "iam-role":
+              raise RuntimeError("EC2 IAM role credentials unavailable")
+
+          s3 = session.client(
+              "s3",
+              config=Config(
+                  connect_timeout=10,
+                  read_timeout=30,
+                  retries={"max_attempts": 3, "mode": "standard"}
+              )
+          )
+
+          def pg(*args, **kwargs):
+              return subprocess.run(
+                  ["runuser", "-u", "postgres", "--", *args],
+                  check=True,
+                  cwd="/",
+                  **kwargs
+              )
+
+          def checksum(path):
+              result = hashlib.sha256()
+
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1048576), b""):
+                      result.update(chunk)
+
+              return result.hexdigest()
+
+          stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+          suffix = uuid.uuid4().hex[:8]
+
+          key = f"backups/postgresql/appdb-{stamp}-{suffix}.dump"
+
+          with tempfile.TemporaryDirectory(prefix="nti-backup-") as directory:
+
+              dump = Path(directory) / "appdb.dump"
+              downloaded = Path(directory) / "restored.dump"
+
+              print("===== CREATE DATABASE BACKUP =====", flush=True)
+
+              with dump.open("wb") as output:
+                  pg(
+                      "pg_dump",
+                      "--no-password",
+                      "--format=custom",
+                      "--dbname", DATABASE,
+                      stdout=output
+                  )
+
+              digest = checksum(dump)
+
+              print(f"Backup size: {dump.stat().st_size} bytes")
+              print(f"SHA256: {digest}")
+
+              print("===== UPLOAD TO S3 =====", flush=True)
+
+              for attempt in range(4):
+
+                  try:
+                      s3.upload_file(
+                          str(dump),
+                          BUCKET,
+                          key,
+                          ExtraArgs={
+                              "ServerSideEncryption": "AES256",
+                              "Metadata": {"sha256": digest}
+                          }
+                      )
+                      break
+
+                  except Exception as error:
+                      if "AccessDenied" not in str(error) or attempt == 3:
+                          raise
+                      time.sleep(15)
+
+              metadata = s3.head_object(
+                  Bucket=BUCKET,
+                  Key=key,
+                  ExpectedBucketOwner=ACCOUNT
+              )
+
+              assert metadata["ContentLength"] == dump.stat().st_size
+              assert metadata["ServerSideEncryption"] == "AES256"
+              assert metadata["Metadata"]["sha256"] == digest
+
+              print(f"BACKUP_KEY={key}")
+              print("S3 UPLOAD: SUCCESS")
+
+              if "--verify-restore" in sys.argv:
+
+                  print("===== DOWNLOAD BACKUP =====", flush=True)
+
+                  s3.download_file(
+                      BUCKET,
+                      key,
+                      str(downloaded)
+                  )
+
+                  if checksum(downloaded) != digest:
+                      raise RuntimeError("Backup checksum mismatch")
+
+                  print("BACKUP INTEGRITY: SUCCESS")
+
+                  test_db = "nti_restore_test_" + uuid.uuid4().hex[:12]
+
+                  pg("createdb", "-T", "template0", test_db)
+
+                  try:
+
+                      print("===== RESTORE TEMPORARY DATABASE =====")
+
+                      with downloaded.open("rb") as archive:
+
+                          pg(
+                              "pg_restore",
+                              "--exit-on-error",
+                              "--single-transaction",
+                              "--no-owner",
+                              "--no-privileges",
+                              "--dbname", test_db,
+                              stdin=archive
+                          )
+
+                      count = pg(
+                          "psql",
+                          "-X",
+                          "-v", "ON_ERROR_STOP=1",
+                          "-At",
+                          "-d", test_db,
+                          "-c", "SELECT count(*) FROM public.notes;",
+                          capture_output=True,
+                          text=True
+                      ).stdout.strip()
+
+                      print(f"Restored notes: {count}")
+                      print("DATABASE RESTORE: SUCCESS")
+
+                  finally:
+                      pg("dropdb", test_db)
+
+              print("BACKUP OPERATION COMPLETED")
+
+    - name: Install backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nti-db-backup.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=NTI PostgreSQL Backup to S3
+          Wants=network-online.target
+          After=network-online.target postgresql.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/python3 /usr/local/sbin/nti-pg-backup.py
+          UMask=0077
+          TimeoutStartSec=900
+          PrivateTmp=true
+
+    - name: Install daily backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nti-db-backup.timer
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Daily NTI PostgreSQL Backup
+
+          [Timer]
+          OnCalendar=*-*-* 02:00:00 UTC
+          Persistent=true
+          Unit=nti-db-backup.service
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Execute backup and restore test
+      ansible.builtin.command:
+        cmd: /usr/bin/python3 /usr/local/sbin/nti-pg-backup.py --verify-restore
+      register: backup_result
+
+    - name: Display backup results
+      ansible.builtin.debug:
+        var: backup_result.stdout_lines
+
+    - name: Enable automatic backup timer
+      ansible.builtin.systemd:
+        name: nti-db-backup.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Verify backup schedule
+      ansible.builtin.command:
+        cmd: systemctl list-timers --all nti-db-backup.timer --no-pager
+      register: timer_result
+      changed_when: false
+
+    - name: Display backup schedule
+      ansible.builtin.debug:
+        var: timer_result.stdout_lines

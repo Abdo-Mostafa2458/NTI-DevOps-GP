@@ -1,0 +1,6 @@
+---
+postgresql_port: 5432
+
+postgresql_allowed_app_cidrs:
+  - "10.20.2.0/24"
+  - "10.20.4.0/24"

@@ -1,0 +1,250 @@
+---
+- name: NTI Server Security Hardening
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+
+    - name: Install security packages
+      block:
+        - ansible.builtin.apt:
+            name:
+              - nftables
+              - unattended-upgrades
+              - logrotate
+            state: present
+            lock_timeout: 60
+            policy_rc_d: 101
+
+      rescue:
+        - ansible.builtin.apt:
+            name:
+              - nftables
+              - unattended-upgrades
+              - logrotate
+            state: present
+            update_cache: true
+            lock_timeout: 60
+            policy_rc_d: 101
+
+    - name: Ensure SSH runtime directory
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Apply SSH security configuration
+      block:
+
+        - name: Create SSH hardening configuration
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-nti-hardening.conf
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+            content: |
+              PermitRootLogin no
+              PasswordAuthentication no
+              KbdInteractiveAuthentication no
+              PubkeyAuthentication yes
+              PermitEmptyPasswords no
+          register: ssh_config
+
+        - name: Validate SSH syntax
+          ansible.builtin.command: /usr/sbin/sshd -t
+          changed_when: false
+
+        - name: Verify effective SSH configuration
+          ansible.builtin.command: /usr/sbin/sshd -T
+          register: ssh_effective
+          changed_when: false
+
+        - name: Verify SSH security settings
+          ansible.builtin.assert:
+            that:
+              - "'permitrootlogin no' in ssh_effective.stdout_lines"
+              - "'passwordauthentication no' in ssh_effective.stdout_lines"
+              - "'kbdinteractiveauthentication no' in ssh_effective.stdout_lines"
+              - "'pubkeyauthentication yes' in ssh_effective.stdout_lines"
+
+        - name: Reload SSH service
+          ansible.builtin.systemd:
+            name: ssh
+            state: reloaded
+          when: ssh_config.changed
+
+      rescue:
+
+        - name: Restore previous SSH configuration
+          ansible.builtin.copy:
+            src: "{{ ssh_config.backup_file }}"
+            dest: /etc/ssh/sshd_config.d/00-nti-hardening.conf
+            remote_src: true
+          when: ssh_config.backup_file is defined
+
+        - name: Remove invalid new SSH configuration
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/00-nti-hardening.conf
+            state: absent
+          when:
+            - ssh_config.changed | default(false)
+            - ssh_config.backup_file is not defined
+
+        - ansible.builtin.fail:
+            msg: SSH hardening validation failed. Configuration rolled back.
+
+    - name: Configure automatic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/99nti-security-updates
+        mode: '0644'
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          Unattended-Upgrade::Automatic-Reboot "false";
+
+    - name: Enable update and log rotation timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+        - logrotate.timer
+
+    - name: Check NTP service
+      ansible.builtin.command:
+        cmd: timedatectl show --property=NTP --value
+      register: ntp_status
+      changed_when: false
+
+    - name: Enable time synchronization
+      ansible.builtin.command: timedatectl set-ntp true
+      when: ntp_status.stdout != 'yes'
+
+    - name: Verify time synchronization
+      ansible.builtin.command: timedatectl status
+      register: clock_status
+      changed_when: false
+
+    - name: Display time status
+      ansible.builtin.debug:
+        var: clock_status.stdout_lines
+
+    - name: Create firewall configuration directory
+      ansible.builtin.file:
+        path: /etc/nti
+        state: directory
+        mode: '0755'
+
+    - name: Create isolated NTI firewall rules
+      ansible.builtin.copy:
+        dest: /etc/nti/host-firewall.nft
+        mode: '0600'
+        content: |
+          add table inet nti_host_filter
+          delete table inet nti_host_filter
+
+          table inet nti_host_filter {
+              chain input {
+                  type filter hook input priority -5; policy drop;
+
+                  iifname "lo" accept
+                  ct state established,related accept
+                  ct state invalid drop
+
+                  ip protocol icmp accept
+                  meta l4proto ipv6-icmp accept
+
+                  udp sport 67 udp dport 68 accept
+                  udp sport 547 udp dport 546 accept
+
+                  ip saddr { {{ allowed_cidrs | join(', ') }} } tcp dport { {{ allowed_ports | join(', ') }} } accept
+
+                  counter drop
+              }
+          }
+
+    - name: Validate firewall rules
+      ansible.builtin.command:
+        cmd: /usr/sbin/nft -c -f /etc/nti/host-firewall.nft
+      changed_when: false
+
+    - name: Install persistent firewall service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nti-host-firewall.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=NTI Host Firewall
+          After=nftables.service
+          Before=nginx.service postgresql.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/nti/host-firewall.nft
+          ExecReload=/usr/sbin/nft -f /etc/nti/host-firewall.nft
+          ExecStop=-/usr/sbin/nft delete table inet nti_host_filter
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Schedule emergency firewall rollback
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - --collect
+          - "--unit={{ rollback_unit }}"
+          - --on-active=10min
+          - /usr/sbin/nft
+          - delete
+          - table
+          - inet
+          - nti_host_filter
+
+    - name: Activate isolated firewall
+      ansible.builtin.command:
+        cmd: /usr/sbin/nft -f /etc/nti/host-firewall.nft
+
+    - name: Verify firewall rules
+      ansible.builtin.command:
+        cmd: /usr/sbin/nft list table inet nti_host_filter
+      register: firewall_status
+      changed_when: false
+
+    - name: Display firewall
+      ansible.builtin.debug:
+        var: firewall_status.stdout_lines
+
+    - name: Verify application
+      ansible.builtin.uri:
+        url: "http://127.0.0.1{{ item }}"
+        status_code: 200
+        use_proxy: false
+        timeout: 15
+      loop:
+        - /healthz
+        - /db-check
+        - /notes
+      when: nti_role == 'app'
+
+    - name: Verify PostgreSQL
+      ansible.builtin.command:
+        cmd: pg_isready -h 127.0.0.1 -p 5432
+      changed_when: false
+      when: nti_role == 'db'
+
+    - name: Verify database backup timer
+      ansible.builtin.command:
+        cmd: systemctl is-active nti-db-backup.timer
+      changed_when: false
+      when: nti_role == 'db'

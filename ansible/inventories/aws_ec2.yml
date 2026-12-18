@@ -1,0 +1,22 @@
+---
+plugin: amazon.aws.aws_ec2
+
+regions:
+  - eu-north-1
+
+filters:
+  instance-state-name: running
+  vpc-id: vpc-069d579fa2570c828
+  instance.group-id:
+    - sg-002cfdf66b055cd7d
+    - sg-0a23484059ec89aa1
+
+hostnames:
+  - instance-id
+
+compose:
+  ansible_host: instance_id
+
+groups:
+  app_servers: "'sg-002cfdf66b055cd7d' in (security_groups | map(attribute='group_id') | list)"
+  db_servers: "'sg-0a23484059ec89aa1' in (security_groups | map(attribute='group_id') | list)"

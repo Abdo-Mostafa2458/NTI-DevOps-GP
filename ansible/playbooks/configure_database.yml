@@ -1,0 +1,15 @@
+---
+- name: Configure PostgreSQL database server
+  hosts: db_servers
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    db_secret: >-
+      {{ lookup('pipe',
+      'aws secretsmanager get-secret-value --secret-id nti/dev/database --query SecretString --output text --region eu-north-1')
+      | from_json }}
+
+  roles:
+    - postgresql

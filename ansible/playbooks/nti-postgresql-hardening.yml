@@ -1,0 +1,210 @@
+---
+- name: NTI PostgreSQL Security Hardening
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+  tasks:
+
+    - name: Discover PostgreSQL authentication file
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -XAt
+          - -d
+          - appdb
+          - -c
+          - SHOW hba_file;
+      register: hba
+      changed_when: false
+
+    - name: Verify application password uses SCRAM
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -XAt
+          - -d
+          - appdb
+          - -c
+          - "SELECT rolpassword LIKE 'SCRAM-SHA-256$%' FROM pg_authid WHERE rolname='appuser';"
+      register: scram
+      changed_when: false
+
+    - name: Require existing SCRAM password
+      ansible.builtin.assert:
+        that:
+          - scram.stdout | trim == 't'
+
+    - name: Create PostgreSQL security backup directory
+      ansible.builtin.file:
+        path: /var/backups/nti-postgresql
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Backup current authentication configuration
+      ansible.builtin.copy:
+        src: "{{ hba.stdout | trim }}"
+        dest: "/var/backups/nti-postgresql/pg_hba-{{ deployment_id }}.conf"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Restrict PostgreSQL network authentication
+      block:
+
+        - name: Configure managed authentication rules
+          ansible.builtin.blockinfile:
+            path: "{{ hba.stdout | trim }}"
+            insertbefore: BOF
+            marker: "# {mark} NTI POSTGRESQL SECURITY"
+            block: |
+              {% for cidr in app_cidrs %}
+              host appdb appuser {{ cidr }} scram-sha-256
+              {% endfor %}
+              host all all 127.0.0.1/32 scram-sha-256
+              host all all ::1/128 scram-sha-256
+              host all all 0.0.0.0/0 reject
+              host all all ::/0 reject
+              host replication all 0.0.0.0/0 reject
+              host replication all ::/0 reject
+
+        - name: Validate authentication rules
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - postgres
+              - --
+              - psql
+              - -XAt
+              - -d
+              - appdb
+              - -c
+              - SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;
+          register: hba_errors
+          changed_when: false
+
+        - name: Require valid authentication rules
+          ansible.builtin.assert:
+            that:
+              - hba_errors.stdout | trim == '0'
+
+        - name: Reload PostgreSQL authentication
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - postgres
+              - --
+              - psql
+              - -v
+              - ON_ERROR_STOP=1
+              - -XAt
+              - -d
+              - appdb
+              - -c
+              - SELECT pg_reload_conf();
+          register: reload_result
+          failed_when: reload_result.rc != 0 or reload_result.stdout | trim != 't'
+
+      rescue:
+
+        - name: Restore previous authentication configuration
+          ansible.builtin.copy:
+            src: "/var/backups/nti-postgresql/pg_hba-{{ deployment_id }}.conf"
+            dest: "{{ hba.stdout | trim }}"
+            remote_src: true
+            owner: postgres
+            group: postgres
+            mode: '0640'
+
+        - name: Reload restored PostgreSQL configuration
+          ansible.builtin.command:
+            cmd: systemctl reload postgresql
+
+        - ansible.builtin.fail:
+            msg: PostgreSQL authentication validation failed and configuration was restored.
+
+    - name: Remove administrative privileges from application user
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - appdb
+          - -c
+          - ALTER ROLE appuser NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+
+    - name: Verify application role responsibilities
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -X
+          - -d
+          - appdb
+          - -c
+          - SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname='appuser';
+      register: role_status
+      changed_when: false
+
+    - name: Display application role
+      ansible.builtin.debug:
+        var: role_status.stdout_lines
+
+    - name: Report database and table ownership
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - postgres
+          - --
+          - psql
+          - -X
+          - -d
+          - appdb
+          - -c
+          - |
+            SELECT datname, pg_get_userbyid(datdba) AS owner
+            FROM pg_database WHERE datname='appdb';
+            SELECT schemaname, tablename, tableowner
+            FROM pg_tables WHERE schemaname='public';
+      register: ownership
+      changed_when: false
+
+    - name: Display ownership
+      ansible.builtin.debug:
+        var: ownership.stdout_lines
+
+    - name: Verify database readiness
+      ansible.builtin.command:
+        cmd: pg_isready -h 127.0.0.1 -p 5432
+      changed_when: false
+
+    - name: Verify backup timer
+      ansible.builtin.command:
+        cmd: systemctl is-active nti-db-backup.timer
+      changed_when: false
