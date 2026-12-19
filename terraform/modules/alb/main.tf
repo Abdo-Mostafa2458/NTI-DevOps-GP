@@ -103,7 +103,7 @@ resource "aws_lb_target_group" "app_https" {
   }
 }
 
-# HTTP Listener: Redirect to HTTPS
+# HTTP Listener: Forward to Application Target Group
 
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.this.arn
@@ -111,16 +111,8 @@ resource "aws_lb_listener" "http" {
   protocol          = "HTTP"
 
   default_action {
-    type = "redirect"
-
-    redirect {
-      port        = "443"
-      protocol    = "HTTPS"
-      host        = "#{host}"
-      path        = "/#{path}"
-      query       = "#{query}"
-      status_code = "HTTP_301"
-    }
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app.arn
   }
 
   lifecycle {
