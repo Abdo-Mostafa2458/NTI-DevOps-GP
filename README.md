@@ -28,6 +28,10 @@ See the complete architecture diagram and AWS resource justification:
 
 ![Application Screenshot](docs/screenshots/application-running.png)
 
+### Additional Project Screenshot
+
+![Additional Project Screenshot](docs/screenshots/additional-project-screenshot.png)
+
 ---
 
 ## TASK 1 – Application and Docker
